@@ -1,26 +1,26 @@
-# preprocess_vstego.py
-
 import os
 import csv
+import time
 from pathlib import Path
 import numpy as np
 import torch
 from tqdm import tqdm
 import concurrent.futures
 
-# === PATHS (edit if you move things) ===
-from pathlib import Path
-
+# ==================================
+# Paths (relative to project root)
+# ==================================
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-RAW_ROOT = PROJECT_ROOT / "data_raw"
-OUT_ROOT = PROJECT_ROOT / "data_preprocessed"
-
+DATA_RAW = PROJECT_ROOT / "data_raw"
+DATA_PREP = PROJECT_ROOT / "data_preprocessed"
+LOGS_ROOT = PROJECT_ROOT / "logs"
 
 FRAMES = 100
 BITS_PER_FRAME = 80
 BYTES_PER_FRAME = BITS_PER_FRAME // 8
 EXPECTED_BYTES = FRAMES * BYTES_PER_FRAME  # 1000
 
+# High-pass kernels for temporal residuals
 HP_KERNELS = [
     np.array([-1, 1], dtype=np.float32),
     np.array([1, -2, 1], dtype=np.float32),
@@ -28,8 +28,8 @@ HP_KERNELS = [
 ]
 
 
-def ensure_dir(path: str):
-    Path(path).mkdir(parents=True, exist_ok=True)
+def ensure_dir(path: Path):
+    path.mkdir(parents=True, exist_ok=True)
 
 
 # ========================
@@ -107,6 +107,12 @@ def normalize(v: np.ndarray) -> np.ndarray:
 
 
 def build_tensor(frames: np.ndarray) -> np.ndarray:
+    """
+    Build final [C,100,80] tensor with:
+      - base channel (bits mapped to -1/+1)
+      - residual channels
+      - fuzzy suspicion map
+    """
     base = frames * 2.0 - 1.0  # 0 → -1, 1 → +1
 
     residuals = temporal_residuals(frames)
@@ -125,25 +131,25 @@ def build_tensor(frames: np.ndarray) -> np.ndarray:
 
 
 # ========================
-# Label CSV
+# Label CSV loaders
 # ========================
 
-def load_train_labels(train_dir: str):
+def load_train_labels(train_dir: Path):
     """
     Returns dict: base_name -> (algo, embed_rate, language)
     train CSV may be named train_lable.csv or train_label.csv.
     """
     candidates = [
-        os.path.join(train_dir, "train_label.csv"),
-        os.path.join(train_dir, "train_lable.csv"),
+        train_dir / "train_label.csv",
+        train_dir / "train_lable.csv",
     ]
     csv_path = None
     for c in candidates:
-        if os.path.exists(c):
+        if c.exists():
             csv_path = c
             break
     if csv_path is None:
-        raise FileNotFoundError("train_label.csv / train_lable.csv not found")
+        raise FileNotFoundError("train_label.csv / train_lable.csv not found in " + str(train_dir))
 
     mapping = {}
     with open(csv_path, newline='', encoding='utf-8') as f:
@@ -156,14 +162,14 @@ def load_train_labels(train_dir: str):
     return mapping
 
 
-def load_test_labels(test_dir: str):
+def load_test_labels(test_dir: Path):
     """
     Returns dict: base_name -> (algo, embed_rate, language)
     test_label.csv contains both cover (algo='none', rate=0) and stego.
     """
-    csv_path = os.path.join(test_dir, "test_label.csv")
-    if not os.path.exists(csv_path):
-        raise FileNotFoundError(csv_path)
+    csv_path = test_dir / "test_label.csv"
+    if not csv_path.exists():
+        raise FileNotFoundError(str(csv_path))
 
     mapping = {}
     with open(csv_path, newline='', encoding='utf-8') as f:
@@ -177,22 +183,35 @@ def load_test_labels(test_dir: str):
 
 
 # ========================
-# Single-file processing
+# Worker function
 # ========================
 
-def process_and_save(path: str, label: int, algo: str, rate: float, out_path: str):
-    if os.path.exists(out_path):
-        return  # skip
-    frames = load_g729a(path)
-    x = build_tensor(frames)
-    sample = {
-        "x": torch.from_numpy(x),              # [C,100,80]
-        "label": torch.tensor(label).long(),   # 0 or 1
-        "algorithm": algo,
-        "embedding_rate": rate,
-        "filename": Path(path).stem,
-    }
-    torch.save(sample, out_path)
+def worker_process(args):
+    """
+    Runs in a subprocess. Returns (status, filename).
+    status ∈ {"ok", "skipped", "error:..."}
+    """
+    path, label, algo, rate, out_path = args
+    path = str(path)
+    out_path = Path(out_path)
+
+    if out_path.exists():
+        return ("skipped", path)
+
+    try:
+        frames = load_g729a(path)
+        x = build_tensor(frames)
+        sample = {
+            "x": torch.from_numpy(x),
+            "label": torch.tensor(label, dtype=torch.long),
+            "algorithm": algo,
+            "embedding_rate": rate,
+            "filename": Path(path).stem,
+        }
+        torch.save(sample, out_path)
+        return ("ok", path)
+    except Exception as e:
+        return (f"error:{e}", path)
 
 
 # ========================
@@ -202,105 +221,166 @@ def process_and_save(path: str, label: int, algo: str, rate: float, out_path: st
 def preprocess_train():
     split = "train"
     print(f"Preprocessing {split}...")
-    train_dir = os.path.join(RAW_ROOT, split)
+    start_time = time.time()
+
+    train_dir = DATA_RAW / split
     labels = load_train_labels(train_dir)
 
-    cover_dir = os.path.join(train_dir, "g729a_0")
-    stego_dir = os.path.join(train_dir, "g729a_Steg")
+    cover_dir = train_dir / "g729a_0"
+    stego_dir = train_dir / "g729a_Steg"
 
-    out_cover = os.path.join(OUT_ROOT, split, "cover")
-    out_stego = os.path.join(OUT_ROOT, split, "stego")
+    out_cover = DATA_PREP / split / "cover"
+    out_stego = DATA_PREP / split / "stego"
     ensure_dir(out_cover)
     ensure_dir(out_stego)
+    ensure_dir(LOGS_ROOT)
 
-    cover_files = list(Path(cover_dir).glob("*.g729a"))
-    stego_files = list(Path(stego_dir).glob("*.g729a"))
+    error_log = LOGS_ROOT / f"preprocess_{split}_errors.txt"
+    if error_log.exists():
+        error_log.unlink()  # start fresh
 
-    # Cover: all files in g729a_0, label=0, algo='none', rate=0
+    cover_files = list(cover_dir.glob("*.g729a"))
+    stego_files = list(stego_dir.glob("*.g729a"))
+
     tasks = []
+
+    # Cover: label=0, algo='none', rate=0.0
     for p in cover_files:
         name = p.stem
-        out_path = os.path.join(out_cover, name + ".pt")
-        tasks.append((str(p), 0, "none", 0.0, out_path))
+        out_path = out_cover / f"{name}.pt"
+        tasks.append((p, 0, "none", 0.0, out_path))
 
-    # Stego: all files in g729a_Steg, metadata from labels
-    missing = 0
+    # Stego: metadata from labels
+    missing_labels = 0
     for p in stego_files:
         name = p.stem
         if name not in labels:
-            missing += 1
+            missing_labels += 1
             continue
         algo, rate, lang = labels[name]
         label = 0 if algo.lower() == "none" else 1
-        out_path = os.path.join(out_stego if label == 1 else out_cover, name + ".pt")
-        tasks.append((str(p), label, algo, rate, out_path))
-    if missing:
-        print(f"[train] Warning: {missing} stego files missing from label CSV")
+        out_path = (out_stego if label == 1 else out_cover) / f"{name}.pt"
+        tasks.append((p, label, algo, rate, out_path))
 
-    # Parallel execution
+    if missing_labels:
+        print(f"[train] Warning: {missing_labels} stego files missing in label CSV")
+
+    total = len(tasks)
+    processed = 0
+    skipped = 0
+    failed = 0
+
     with concurrent.futures.ProcessPoolExecutor() as ex:
-        list(tqdm(
-            ex.map(lambda args: process_and_save(*args), tasks),
-            total=len(tasks),
-            desc="train"
-        ))
+        for status, path in tqdm(
+            ex.map(worker_process, tasks),
+            total=total,
+            desc="train",
+        ):
+            processed += 1
+            if status == "ok":
+                continue
+            elif status == "skipped":
+                skipped += 1
+            elif status.startswith("error:"):
+                failed += 1
+                with error_log.open("a", encoding="utf-8") as f:
+                    f.write(f"{path}\t{status}\n")
+
+    duration = time.time() - start_time
+    speed = total / duration if duration > 0 else 0.0
+    print(f"[train] Done. Total tasks: {total}")
+    print(f"[train] Skipped (already existed): {skipped}")
+    print(f"[train] Failed: {failed}")
+    print(f"[train] Duration: {duration:.1f}s, Speed: {speed:.1f} files/s")
+    if failed:
+        print(f"[train] Error log: {error_log}")
 
 
 def preprocess_test():
     split = "test"
     print(f"Preprocessing {split}...")
-    test_dir = os.path.join(RAW_ROOT, split)
+    start_time = time.time()
+
+    test_dir = DATA_RAW / split
     labels = load_test_labels(test_dir)
 
-    cover_dir = os.path.join(test_dir, "g729a_0")
-    stego_dir = os.path.join(test_dir, "g729a_Steg")
-    cover_dir_p = Path(cover_dir)
-    stego_dir_p = Path(stego_dir)
+    cover_dir = test_dir / "g729a_0"
+    stego_dir = test_dir / "g729a_Steg"
 
-    out_cover = os.path.join(OUT_ROOT, split, "cover")
-    out_stego = os.path.join(OUT_ROOT, split, "stego")
+    out_cover = DATA_PREP / split / "cover"
+    out_stego = DATA_PREP / split / "stego"
     ensure_dir(out_cover)
     ensure_dir(out_stego)
+    ensure_dir(LOGS_ROOT)
+
+    error_log = LOGS_ROOT / f"preprocess_{split}_errors.txt"
+    if error_log.exists():
+        error_log.unlink()
 
     tasks = []
     missing_files = 0
 
     for name, (algo, rate, lang) in labels.items():
-        # decide expected folder by algo
         if algo.lower() == "none":
-            p = cover_dir_p / f"{name}.g729a"
+            p = cover_dir / f"{name}.g729a"
             label = 0
             out_dir = out_cover
         else:
-            p = stego_dir_p / f"{name}.g729a"
+            p = stego_dir / f"{name}.g729a"
             label = 1
             out_dir = out_stego
 
         if not p.exists():
-            # try the other folder just in case
-            alt = (stego_dir_p if algo.lower() == "none" else cover_dir_p) / f"{name}.g729a"
+            # try the opposite folder, just in case
+            alt = (stego_dir if label == 0 else cover_dir) / f"{name}.g729a"
             if alt.exists():
                 p = alt
             else:
                 missing_files += 1
                 continue
 
-        out_path = os.path.join(out_dir, name + ".pt")
-        tasks.append((str(p), label, algo, rate, out_path))
+        out_path = out_dir / f"{name}.pt"
+        tasks.append((p, label, algo, rate, out_path))
 
     if missing_files:
         print(f"[test] Warning: {missing_files} labeled entries had no .g729a file")
 
+    total = len(tasks)
+    processed = 0
+    skipped = 0
+    failed = 0
+
     with concurrent.futures.ProcessPoolExecutor() as ex:
-        list(tqdm(
-            ex.map(lambda args: process_and_save(*args), tasks),
-            total=len(tasks),
-            desc="test"
-        ))
+        for status, path in tqdm(
+            ex.map(worker_process, tasks),
+            total=total,
+            desc="test",
+        ):
+            processed += 1
+            if status == "ok":
+                continue
+            elif status == "skipped":
+                skipped += 1
+            elif status.startswith("error:"):
+                failed += 1
+                with error_log.open("a", encoding="utf-8") as f:
+                    f.write(f"{path}\t{status}\n")
+
+    duration = time.time() - start_time
+    speed = total / duration if duration > 0 else 0.0
+    print(f"[test] Done. Total tasks: {total}")
+    print(f"[test] Skipped (already existed): {skipped}")
+    print(f"[test] Failed: {failed}")
+    print(f"[test] Duration: {duration:.1f}s, Speed: {speed:.1f} files/s")
+    if failed:
+        print(f"[test] Error log: {error_log}")
 
 
 if __name__ == "__main__":
-    ensure_dir(OUT_ROOT)
+    ensure_dir(DATA_PREP)
+    ensure_dir(LOGS_ROOT)
+
     preprocess_train()
     preprocess_test()
+
     print("Preprocessing DONE.")
