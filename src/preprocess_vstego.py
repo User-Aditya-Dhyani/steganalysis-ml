@@ -1,6 +1,7 @@
 import os
 import csv
 import time
+import argparse
 from pathlib import Path
 import numpy as np
 import torch
@@ -65,7 +66,7 @@ def temporal_residuals(frames: np.ndarray) -> np.ndarray:
             out[t] = np.tensordot(k, window, axes=([0, 0]))
         residual_maps.append(out)
 
-    return np.stack(residual_maps, axis=0)  # [K, T, F]
+    return np.stack(residual_maps, axis=0)  # [3,100,80]
 
 
 def compute_fuzzy_stats(frames: np.ndarray, residuals: np.ndarray):
@@ -79,21 +80,18 @@ def compute_fuzzy_stats(frames: np.ndarray, residuals: np.ndarray):
     for t in range(T):
         fr = frames[t]
 
-        # entropy
         p = fr.mean()
         if p <= 0.0 or p >= 1.0:
             ent[t] = 0.0
         else:
             ent[t] = -p * np.log2(p) - (1 - p) * np.log2(1 - p)
 
-        # flip-rate vs previous
         if t == 0:
             flip[t] = 0.0
         else:
             flip[t] = np.mean(fr != prev)
             prev = fr
 
-        # residual energy
         res_energy[t] = np.mean(np.abs(residuals[:, t, :]))
 
     return ent, flip, res_energy
@@ -107,13 +105,7 @@ def normalize(v: np.ndarray) -> np.ndarray:
 
 
 def build_tensor(frames: np.ndarray) -> np.ndarray:
-    """
-    Build final [C,100,80] tensor with:
-      - base channel (bits mapped to -1/+1)
-      - residual channels
-      - fuzzy suspicion map
-    """
-    base = frames * 2.0 - 1.0  # 0 → -1, 1 → +1
+    base = frames * 2.0 - 1.0
 
     residuals = temporal_residuals(frames)
     ent, flip, res_energy = compute_fuzzy_stats(frames, residuals)
@@ -121,12 +113,13 @@ def build_tensor(frames: np.ndarray) -> np.ndarray:
     ent_n = normalize(ent)
     flip_n = normalize(flip)
     res_n = normalize(res_energy)
-    susp = (ent_n + flip_n + res_n) / 3.0  # [T]
 
-    fuzzy_map = np.tile(susp[:, None], (1, BITS_PER_FRAME))  # [T, F]
+    susp = (ent_n + flip_n + res_n) / 3.0
+
+    fuzzy_map = np.tile(susp[:, None], (1, BITS_PER_FRAME))
 
     channels = [base] + [r for r in residuals] + [fuzzy_map]
-    arr = np.stack(channels, axis=0).astype(np.float32)  # [C, T, F]
+    arr = np.stack(channels, axis=0).astype(np.float32)  # [C,100,80]
     return arr
 
 
@@ -135,50 +128,37 @@ def build_tensor(frames: np.ndarray) -> np.ndarray:
 # ========================
 
 def load_train_labels(train_dir: Path):
-    """
-    Returns dict: base_name -> (algo, embed_rate, language)
-    train CSV may be named train_lable.csv or train_label.csv.
-    """
-    candidates = [
-        train_dir / "train_label.csv",
-        train_dir / "train_lable.csv",
-    ]
-    csv_path = None
-    for c in candidates:
-        if c.exists():
-            csv_path = c
+    # choose file named properly or the typo version
+    for name in ("train_label.csv", "train_lable.csv"):
+        p = train_dir / name
+        if p.exists():
+            csv_path = p
             break
-    if csv_path is None:
-        raise FileNotFoundError("train_label.csv / train_lable.csv not found in " + str(train_dir))
+    else:
+        raise FileNotFoundError("train_label.csv or train_lable.csv missing.")
 
     mapping = {}
     with open(csv_path, newline='', encoding='utf-8') as f:
         r = csv.reader(f)
         for row in r:
-            if not row:
-                continue
-            name, algo, rate, lang = row
-            mapping[name] = (algo, float(rate), lang)
+            if row:
+                name, algo, rate, lang = row
+                mapping[name] = algo  # ONLY store algo, but we won't save it
     return mapping
 
 
 def load_test_labels(test_dir: Path):
-    """
-    Returns dict: base_name -> (algo, embed_rate, language)
-    test_label.csv contains both cover (algo='none', rate=0) and stego.
-    """
     csv_path = test_dir / "test_label.csv"
     if not csv_path.exists():
-        raise FileNotFoundError(str(csv_path))
+        raise FileNotFoundError("test_label.csv missing.")
 
     mapping = {}
     with open(csv_path, newline='', encoding='utf-8') as f:
         r = csv.reader(f)
         for row in r:
-            if not row:
-                continue
-            name, algo, rate, lang = row
-            mapping[name] = (algo, float(rate), lang)
+            if row:
+                name, algo, rate, lang = row
+                mapping[name] = algo
     return mapping
 
 
@@ -187,11 +167,7 @@ def load_test_labels(test_dir: Path):
 # ========================
 
 def worker_process(args):
-    """
-    Runs in a subprocess. Returns (status, filename).
-    status ∈ {"ok", "skipped", "error:..."}
-    """
-    path, label, algo, rate, out_path = args
+    path, label, out_path = args
     path = str(path)
     out_path = Path(out_path)
 
@@ -200,28 +176,28 @@ def worker_process(args):
 
     try:
         frames = load_g729a(path)
-        x = build_tensor(frames)
+        x = build_tensor(frames)  # float32
+
         sample = {
-            "x": torch.from_numpy(x),
-            "label": torch.tensor(label, dtype=torch.long),
-            "algorithm": algo,
-            "embedding_rate": rate,
-            "filename": Path(path).stem,
+            "x": torch.from_numpy(x),     # [C,100,80]
+            "label": torch.tensor(label), # 0 or 1
+            "filename": Path(path).stem,  # optional
         }
         torch.save(sample, out_path)
         return ("ok", path)
+
     except Exception as e:
         return (f"error:{e}", path)
 
 
 # ========================
-# Split-level preprocessing
+# Preprocess functions
 # ========================
 
-def preprocess_train():
+def preprocess_train(limit=None, percent=None):
     split = "train"
     print(f"Preprocessing {split}...")
-    start_time = time.time()
+    start = time.time()
 
     train_dir = DATA_RAW / split
     labels = load_train_labels(train_dir)
@@ -237,69 +213,73 @@ def preprocess_train():
 
     error_log = LOGS_ROOT / f"preprocess_{split}_errors.txt"
     if error_log.exists():
-        error_log.unlink()  # start fresh
+        error_log.unlink()
 
+    # ---------------------------
+    # Separate lists for balance
+    # ---------------------------
     cover_files = list(cover_dir.glob("*.g729a"))
     stego_files = list(stego_dir.glob("*.g729a"))
 
+    # Random shuffle
+    rng = np.random.default_rng()
+    rng.shuffle(cover_files)
+    rng.shuffle(stego_files)
+
+    # Apply limits BALANCED
+    if limit is not None:
+        cover_files = cover_files[:limit]
+        stego_files = stego_files[:limit]
+
+    # percent mode (balanced)
+    if percent is not None:
+        n_cover = int(len(cover_files) * percent)
+        n_stego = int(len(stego_files) * percent)
+        cover_files = cover_files[:n_cover]
+        stego_files = stego_files[:n_stego]
+
+    print(f"[train] Using {len(cover_files)} cover samples")
+    print(f"[train] Using {len(stego_files)} stego samples")
+
+    # ---------------------------
+    # Build task list
+    # ---------------------------
     tasks = []
 
-    # Cover: label=0, algo='none', rate=0.0
     for p in cover_files:
         name = p.stem
         out_path = out_cover / f"{name}.pt"
-        tasks.append((p, 0, "none", 0.0, out_path))
+        tasks.append((p, 0, out_path))
 
-    # Stego: metadata from labels
-    missing_labels = 0
     for p in stego_files:
         name = p.stem
-        if name not in labels:
-            missing_labels += 1
-            continue
-        algo, rate, lang = labels[name]
-        label = 0 if algo.lower() == "none" else 1
-        out_path = (out_stego if label == 1 else out_cover) / f"{name}.pt"
-        tasks.append((p, label, algo, rate, out_path))
+        algo = labels.get(name, "none")
+        label = 0 if algo == "none" else 1
+        outdir = out_stego if label == 1 else out_cover
+        out_path = outdir / f"{name}.pt"
+        tasks.append((p, label, out_path))
 
-    if missing_labels:
-        print(f"[train] Warning: {missing_labels} stego files missing in label CSV")
+    print(f"[train] Total to process: {len(tasks)}")
 
-    total = len(tasks)
-    processed = 0
-    skipped = 0
     failed = 0
-
     with concurrent.futures.ProcessPoolExecutor() as ex:
         for status, path in tqdm(
             ex.map(worker_process, tasks),
-            total=total,
+            total=len(tasks),
             desc="train",
         ):
-            processed += 1
-            if status == "ok":
-                continue
-            elif status == "skipped":
-                skipped += 1
-            elif status.startswith("error:"):
+            if status.startswith("error"):
                 failed += 1
                 with error_log.open("a", encoding="utf-8") as f:
                     f.write(f"{path}\t{status}\n")
 
-    duration = time.time() - start_time
-    speed = total / duration if duration > 0 else 0.0
-    print(f"[train] Done. Total tasks: {total}")
-    print(f"[train] Skipped (already existed): {skipped}")
-    print(f"[train] Failed: {failed}")
-    print(f"[train] Duration: {duration:.1f}s, Speed: {speed:.1f} files/s")
-    if failed:
-        print(f"[train] Error log: {error_log}")
+    print(f"[train] Done. Failed: {failed}. Time: {time.time() - start:.1f}s")
 
 
-def preprocess_test():
+def preprocess_test(limit=None, percent=None):
     split = "test"
     print(f"Preprocessing {split}...")
-    start_time = time.time()
+    start = time.time()
 
     test_dir = DATA_RAW / split
     labels = load_test_labels(test_dir)
@@ -318,36 +298,27 @@ def preprocess_test():
         error_log.unlink()
 
     tasks = []
-    missing_files = 0
 
-    for name, (algo, rate, lang) in labels.items():
-        if algo.lower() == "none":
-            p = cover_dir / f"{name}.g729a"
-            label = 0
-            out_dir = out_cover
-        else:
-            p = stego_dir / f"{name}.g729a"
-            label = 1
-            out_dir = out_stego
+    for name, algo in labels.items():
+        lab = 0 if algo == "none" else 1
+        src = cover_dir if lab == 0 else stego_dir
+        p = src / f"{name}.g729a"
 
         if not p.exists():
-            # try the opposite folder, just in case
-            alt = (stego_dir if label == 0 else cover_dir) / f"{name}.g729a"
-            if alt.exists():
-                p = alt
-            else:
-                missing_files += 1
-                continue
+            continue
 
-        out_path = out_dir / f"{name}.pt"
-        tasks.append((p, label, algo, rate, out_path))
+        out = (out_stego if lab else out_cover) / f"{name}.pt"
+        tasks.append((p, lab, out))
 
-    if missing_files:
-        print(f"[test] Warning: {missing_files} labeled entries had no .g729a file")
+    total_all = len(tasks)
+    if percent is not None:
+        tasks = tasks[: int(total_all * percent)]
+    if limit is not None:
+        tasks = tasks[:limit]
 
     total = len(tasks)
-    processed = 0
-    skipped = 0
+    print(f"[test] Processing {total} samples (from {total_all})")
+
     failed = 0
 
     with concurrent.futures.ProcessPoolExecutor() as ex:
@@ -356,31 +327,28 @@ def preprocess_test():
             total=total,
             desc="test",
         ):
-            processed += 1
-            if status == "ok":
-                continue
-            elif status == "skipped":
-                skipped += 1
-            elif status.startswith("error:"):
+            if status.startswith("error"):
                 failed += 1
                 with error_log.open("a", encoding="utf-8") as f:
                     f.write(f"{path}\t{status}\n")
 
-    duration = time.time() - start_time
-    speed = total / duration if duration > 0 else 0.0
-    print(f"[test] Done. Total tasks: {total}")
-    print(f"[test] Skipped (already existed): {skipped}")
-    print(f"[test] Failed: {failed}")
-    print(f"[test] Duration: {duration:.1f}s, Speed: {speed:.1f} files/s")
-    if failed:
-        print(f"[test] Error log: {error_log}")
+    print(f"[test] Done. Failed: {failed}. Time: {time.time() - start:.1f}s")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument("--limit-train", type=int, default=None)
+    parser.add_argument("--limit-test", type=int, default=None)
+    parser.add_argument("--percent-train", type=float, default=None)
+    parser.add_argument("--percent-test", type=float, default=None)
+
+    args = parser.parse_args()
+
     ensure_dir(DATA_PREP)
     ensure_dir(LOGS_ROOT)
 
-    preprocess_train()
-    preprocess_test()
+    preprocess_train(limit=args.limit_train, percent=args.percent_train)
+    preprocess_test(limit=args.limit_test, percent=args.percent_test)
 
     print("Preprocessing DONE.")

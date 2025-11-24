@@ -1,227 +1,88 @@
+# File: src/train.py
+import os
 import argparse
-import time
-from pathlib import Path
+import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import Dataset, DataLoader
+from model import TENet
+import torch.nn as nn
+import torch.optim as optim
 from tqdm import tqdm
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
 
-from utils_train import (
-    load_config,
-    override_config,
-    make_run_dir,
-    save_checkpoint,
-    load_checkpoint,
-    log_line,
-    log_metrics_csv,
-    PROJECT_ROOT,
-)
+class VStegoDataset(Dataset):
+    def __init__(self, root_dir):
+        self.samples = []
+        for label_dir, label in [("g729a_0", 0), ("g729a_Steg", 1)]:
+            folder = os.path.join(root_dir, label_dir)
+            if not os.path.isdir(folder): continue
+            for fname in os.listdir(folder):
+                if fname.endswith(".npy"):
+                    self.samples.append((os.path.join(folder, fname), label))
+    def __len__(self):
+        return len(self.samples)
+    def __getitem__(self, idx):
+        path, label = self.samples[idx]
+        data = np.load(path)
+        data = torch.from_numpy(data.astype(np.int64))
+        return data, label
 
-# relative imports
-from dataset_vstego import VStegoDataset
-from model_fuzconv import FuzConvNet
-
-
-# =====================================================================
-# Training function
-# =====================================================================
-
-def train_loop(
-    model,
-    optimizer,
-    scaler,
-    device,
-    train_loader,
-    run_dir,
-    start_epoch,
-    total_epochs,
-    config,
-):
-    """
-    Full training engine with pretty progress display and epoch summaries.
-    """
-
+def train_one_epoch(model, loader, criterion, optimizer, device):
     model.train()
+    running_loss = 0.0
+    y_true, y_pred = [], []
 
-    for epoch in range(start_epoch, total_epochs + 1):
-        epoch_start = time.time()
+    pbar = tqdm(loader, desc="Training", leave=False)
+    for data, target in pbar:
+        data, target = data.to(device), target.to(device).float()
+        optimizer.zero_grad()
+        output = model(data)
+        loss = criterion(output, target)
+        loss.backward()
+        optimizer.step()
 
-        progress = tqdm(
-            train_loader,
-            desc=f"Epoch {epoch}/{total_epochs}",
-            ncols=100,
-            leave=False,
-        )
+        running_loss += loss.item()
+        pred = (output > 0.5).float().detach().cpu().numpy()
+        y_pred.extend(pred)
+        y_true.extend(target.detach().cpu().numpy())
 
-        running_loss = 0.0
-        num_correct = 0
-        num_total = 0
+        pbar.set_postfix(loss=running_loss / (len(y_true) / len(target)))
 
-        for batch_idx, batch in enumerate(progress):
-            x = batch["x"].to(device)
-            y = batch["label"].to(device)
+    avg_loss = running_loss / len(loader)
+    acc = accuracy_score(y_true, y_pred)
+    prec = precision_score(y_true, y_pred)
+    rec = recall_score(y_true, y_pred)
+    f1 = f1_score(y_true, y_pred)
 
-            optimizer.zero_grad()
+    return avg_loss, acc, prec, rec, f1
 
-            # AMP training
-            with torch.cuda.amp.autocast(enabled=config.get("amp", True)):
-                logits = model(x)
-                loss = torch.nn.functional.cross_entropy(logits, y)
-
-            # Update metrics
-            running_loss += loss.item()
-            preds = logits.argmax(dim=1)
-            num_correct += (preds == y).sum().item()
-            num_total += y.size(0)
-
-            # Backward with AMP
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
-
-            # Update tqdm
-            avg_loss = running_loss / (batch_idx + 1)
-            acc = num_correct / num_total
-            progress.set_postfix({"loss": f"{avg_loss:.4f}", "acc": f"{acc:.4f}"})
-
-        # End of epoch
-        epoch_time = time.time() - epoch_start
-        avg_loss = running_loss / len(train_loader)
-        acc = num_correct / num_total
-
-        # Log summary
-        log_line(run_dir, f"Epoch {epoch}: loss={avg_loss:.4f}, acc={acc:.4f}, time={epoch_time:.1f}s")
-        log_metrics_csv(
-            run_dir,
-            {
-                "epoch": epoch,
-                "loss": f"{avg_loss:.4f}",
-                "accuracy": f"{acc:.4f}",
-                "time": f"{epoch_time:.2f}",
-            },
-        )
-
-        # Print nice summary block
-        print("")
-        print("=" * 50)
-        print(f"Epoch {epoch}/{total_epochs}")
-        print(f"  Loss:      {avg_loss:.4f}")
-        print(f"  Accuracy:  {acc:.4f}")
-        print(f"  Duration:  {epoch_time:.1f}s")
-        print("=" * 50)
-        print("")
-
-        # Save checkpoint
-        state = {"epoch": epoch}
-        ckpt_path = save_checkpoint(run_dir, epoch, model, optimizer, scaler, state)
-        print(f"Saved checkpoint: {ckpt_path}")
-
-
-# =====================================================================
-# Build model by name
-# =====================================================================
-
-def build_model(name: str):
-    if name == "FuzConvNet":
-        return FuzConvNet()
-    else:
-        raise ValueError(f"Unknown model: {name}")
-
-
-# =====================================================================
-# Main
-# =====================================================================
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--train-dir", type=str, default="data_preprocessed/train")
+    return parser.parse_args()
 
 def main():
-    ap = argparse.ArgumentParser()
+    args = parse_args()
 
-    # Config source
-    ap.add_argument("--config", type=str, default=None, help="Path to a config .json")
-    ap.add_argument("--exp-name", type=str, default=None, help="Name of the experiment folder")
-    ap.add_argument("--resume", type=str, default=None, help="Path to checkpoint to resume from")
-
-    # CLI overrides (merged with config file)
-    ap.add_argument("--epochs", type=int, default=None)
-    ap.add_argument("--batch-size", type=int, default=None)
-    ap.add_argument("--lr", type=float, default=None)
-    ap.add_argument("--num-workers", type=int, default=None)
-    ap.add_argument("--amp", type=bool, default=None)
-
-    args = ap.parse_args()
-
-    # Load config
-    config = load_config(args.config)
-    cli_override_dict = {
-        "epochs": args.epochs,
-        "batch_size": args.batch_size,
-        "learning_rate": args.lr,
-        "num_workers": args.num_workers,
-        "amp": args.amp,
-    }
-    config = override_config(config, cli_override_dict)
-
-    # Defaults if missing
-    config.setdefault("epochs", 10)
-    config.setdefault("batch_size", 32)
-    config.setdefault("learning_rate", 1e-3)
-    config.setdefault("num_workers", 4)
-    config.setdefault("model", "FuzConvNet")
-
-    print("Final config:")
-    for k, v in config.items():
-        print(f"  {k}: {v}")
-
-    # Make/log run folder
-    if args.resume:
-        print(f"Resuming from {args.resume}")
-        run_dir = Path(args.resume).resolve().parents[1]
-    else:
-        run_dir = make_run_dir(config, args.exp_name)
-
-    print(f"Run dir: {run_dir}")
-
-    # Load dataset
-    DATA_PREP = PROJECT_ROOT / "data_preprocessed"
-    train_root = DATA_PREP / "train"
-
-    train_ds = VStegoDataset(train_root)
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=config["batch_size"],
-        shuffle=True,
-        num_workers=config["num_workers"],
-        pin_memory=True,
-        persistent_workers=True if config["num_workers"] > 0 else False,
-    )
-
-    # Model
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = build_model(config["model"]).to(device)
+    dataset = VStegoDataset(args.train_dir)
+    loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True, num_workers=4)
+    model = TENet().to(device)
+    criterion = nn.BCELoss()
+    optimizer = optim.Adam(model.parameters(), lr=args.lr)
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=config["learning_rate"])
-    scaler = torch.cuda.amp.GradScaler(enabled=config["amp"])
+    os.makedirs("runs", exist_ok=True)
 
-    # Resume?
-    start_epoch = 1
-    if args.resume:
-        last_epoch, train_state = load_checkpoint(args.resume, model, optimizer, scaler)
-        start_epoch = last_epoch + 1
-        print(f"Resumed from epoch {last_epoch}")
+    for epoch in range(1, args.epochs + 1):
+        print(f"\nEpoch {epoch}/{args.epochs}")
+        loss, acc, prec, rec, f1 = train_one_epoch(model, loader, criterion, optimizer, device)
+        print(f"Loss: {loss:.4f} | Acc: {acc:.4f} | Prec: {prec:.4f} | Rec: {rec:.4f} | F1: {f1:.4f}")
 
-    # Train
-    train_loop(
-        model=model,
-        optimizer=optimizer,
-        scaler=scaler,
-        device=device,
-        train_loader=train_loader,
-        run_dir=run_dir,
-        start_epoch=start_epoch,
-        total_epochs=config["epochs"],
-        config=config,
-    )
-
-    print("Training complete.")
-
+        torch.save(model.state_dict(), f"runs/model_epoch{epoch}.pth")
 
 if __name__ == "__main__":
     main()
+

@@ -4,10 +4,7 @@ import os
 import glob
 import torch
 from torch.utils.data import Dataset
-
 from pathlib import Path
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 class VStegoDataset(Dataset):
@@ -22,5 +19,10 @@ class VStegoDataset(Dataset):
         return len(self.files)
 
     def __getitem__(self, idx):
-        sample = torch.load(self.files[idx])
-        return sample["x"], sample["label"]
+        data = torch.load(self.files[idx])
+        # ALWAYS return the dictionary format expected by train/eval
+        return {
+            "x": data["x"],              # Tensor [5,100,80]
+            "label": data["label"],      # 0 or 1
+            "filename": data.get("filename", "")
+        }

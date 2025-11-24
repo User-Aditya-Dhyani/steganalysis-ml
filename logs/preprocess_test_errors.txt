@@ -1,5 +1,0 @@
-D:\ML\steg\data_raw\test\g729a_0\English261631.g729a	error:[enforce fail at inline_container.cc:603] . unexpected pos 640 vs 534
-D:\ML\steg\data_raw\test\g729a_Steg\English261638.g729a	error:[enforce fail at inline_container.cc:603] . unexpected pos 640 vs 534
-D:\ML\steg\data_raw\test\g729a_0\English261639.g729a	error:[enforce fail at inline_container.cc:603] . unexpected pos 640 vs 534
-D:\ML\steg\data_raw\test\g729a_Steg\English261643.g729a	error:[enforce fail at inline_container.cc:603] . unexpected pos 640 vs 534
-D:\ML\steg\data_raw\test\g729a_Steg\English261644.g729a	error:[enforce fail at inline_container.cc:603] . unexpected pos 640 vs 534
