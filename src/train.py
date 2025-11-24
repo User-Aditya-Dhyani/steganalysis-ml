@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.optim as optim
 from tqdm import tqdm
 from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
+from datetime import datetime
 
 class VStegoDataset(Dataset):
     def __init__(self, root_dir):
@@ -75,13 +76,17 @@ def main():
     optimizer = optim.Adam(model.parameters(), lr=args.lr)
 
     os.makedirs("runs", exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_dir = os.path.join("runs", f"run_{timestamp}")
+    os.makedirs(run_dir, exist_ok=True)
 
     for epoch in range(1, args.epochs + 1):
         print(f"\nEpoch {epoch}/{args.epochs}")
         loss, acc, prec, rec, f1 = train_one_epoch(model, loader, criterion, optimizer, device)
         print(f"Loss: {loss:.4f} | Acc: {acc:.4f} | Prec: {prec:.4f} | Rec: {rec:.4f} | F1: {f1:.4f}")
-
-        torch.save(model.state_dict(), f"runs/model_epoch{epoch}.pth")
+	
+	if epoch % 15 == 0:
+            torch.save(model.state_dict(), os.path.join(run_dir, f"model_epoch{epoch}.pth"))
 
 if __name__ == "__main__":
     main()

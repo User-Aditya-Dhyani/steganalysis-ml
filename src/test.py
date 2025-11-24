@@ -1,4 +1,5 @@
 import os
+import json
 import argparse
 import numpy as np
 import torch
@@ -55,6 +56,32 @@ def main():
 
     acc, prec, rec, f1 = evaluate(model, loader, device)
     print(f"Test Accuracy: {acc:.4f}\nPrecision: {prec:.4f}\nRecall: {rec:.4f}\nF1 Score: {f1:.4f}")
+
+    model_path = os.path.normpath(args.model_path)
+    run_folder = os.path.basename(os.path.dirname(model_path))
+    epoch_num = int(os.path.splitext(os.path.basename(model_path))[0].split("epoch")[-1])
+
+    log_dir = "eval_logs"
+    os.makedirs(log_dir, exist_ok=True)
+    log_path = os.path.join(log_dir, f"{run_folder}.json")
+
+    if os.path.exists(log_path):
+        with open(log_path, "r") as f:
+            results = json.load(f)
+    else:
+        results = {}
+
+    results[str(epoch_num)] = {
+        "accuracy": round(acc, 4),
+        "precision": round(prec, 4),
+        "recall": round(rec, 4),
+        "f1": round(f1, 4)
+    }
+
+    with open(log_path, "w") as f:
+        json.dump(results, f, indent=2)
+
+    print(f"Metrics for epoch {epoch_num} saved to {log_path}")
 
 if __name__ == "__main__":
     main()
