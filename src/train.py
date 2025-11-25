@@ -1,9 +1,9 @@
-# File: src/train.py
 import os
 import argparse
 import numpy as np
 import torch
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, Subset
+from sklearn.model_selection import train_test_split
 from model import TENet
 import torch.nn as nn
 import torch.optim as optim
@@ -12,21 +12,27 @@ from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_sc
 from datetime import datetime
 
 class VStegoDataset(Dataset):
-    def __init__(self, root_dir):
-        self.samples = []
-        for label_dir, label in [("g729a_0", 0), ("g729a_Steg", 1)]:
-            folder = os.path.join(root_dir, label_dir)
-            if not os.path.isdir(folder): continue
-            for fname in os.listdir(folder):
-                if fname.endswith(".npy"):
-                    self.samples.append((os.path.join(folder, fname), label))
+    def __init__(self, samples):
+        self.samples = samples
+
     def __len__(self):
         return len(self.samples)
+
     def __getitem__(self, idx):
         path, label = self.samples[idx]
         data = np.load(path)
         data = torch.from_numpy(data.astype(np.int64))
         return data, label
+
+def get_samples(root_dir):
+    samples = []
+    for label_dir, label in [("g729a_0", 0), ("g729a_Steg", 1)]:
+        folder = os.path.join(root_dir, label_dir)
+        if not os.path.isdir(folder): continue
+        for fname in os.listdir(folder):
+            if fname.endswith(".npy"):
+                samples.append((os.path.join(folder, fname), label))
+    return samples
 
 def train_one_epoch(model, loader, criterion, optimizer, device):
     model.train()
@@ -49,6 +55,9 @@ def train_one_epoch(model, loader, criterion, optimizer, device):
 
         pbar.set_postfix(loss=running_loss / (len(y_true) / len(target)))
 
+        del data, target, output, loss
+        torch.cuda.empty_cache()
+
     avg_loss = running_loss / len(loader)
     acc = accuracy_score(y_true, y_pred)
     prec = precision_score(y_true, y_pred)
@@ -57,37 +66,74 @@ def train_one_epoch(model, loader, criterion, optimizer, device):
 
     return avg_loss, acc, prec, rec, f1
 
-def parse_args():
+def evaluate(model, loader, device):
+    model.eval()
+    y_true, y_pred = [], []
+    with torch.no_grad():
+        for data, target in loader:
+            data, target = data.to(device), target.to(device).float()
+            output = model(data)
+            preds = (output > 0.5).float().cpu().numpy()
+            y_pred.extend(preds)
+            y_true.extend(target.cpu().numpy())
+
+    acc = accuracy_score(y_true, y_pred)
+    prec = precision_score(y_true, y_pred)
+    rec = recall_score(y_true, y_pred)
+    f1 = f1_score(y_true, y_pred)
+    return acc, prec, rec, f1
+
+def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--train-dir", type=str, default="data_preprocessed/train")
-    return parser.parse_args()
+    args = parser.parse_args()
 
-def main():
-    args = parse_args()
-
+    torch.backends.cudnn.benchmark = True
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    dataset = VStegoDataset(args.train_dir)
-    loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True, num_workers=4)
+
+    # Prepare dataset and split
+    samples = get_samples(args.train_dir)
+    paths = [s[0] for s in samples]
+    labels = [s[1] for s in samples]
+    train_idx, val_idx = train_test_split(
+        np.arange(len(samples)), stratify=labels, test_size=0.1, random_state=42
+    )
+    train_set = VStegoDataset([samples[i] for i in train_idx])
+    val_set = VStegoDataset([samples[i] for i in val_idx])
+
+    train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True,
+                              num_workers=4, pin_memory=True, persistent_workers=True)
+    val_loader = DataLoader(val_set, batch_size=args.batch_size, shuffle=False,
+                            num_workers=4, pin_memory=True, persistent_workers=True)
+
+    # Model setup
     model = TENet().to(device)
     criterion = nn.BCELoss()
     optimizer = optim.Adam(model.parameters(), lr=args.lr)
 
-    os.makedirs("runs", exist_ok=True)
+    # Save directory setup
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_dir = os.path.join("runs", f"run_{timestamp}")
-    os.makedirs(run_dir, exist_ok=True)
+    save_dir = os.path.join("runs", f"run_{timestamp}")
+    os.makedirs(save_dir, exist_ok=True)
+    best_f1 = 0.0
 
     for epoch in range(1, args.epochs + 1):
         print(f"\nEpoch {epoch}/{args.epochs}")
-        loss, acc, prec, rec, f1 = train_one_epoch(model, loader, criterion, optimizer, device)
-        print(f"Loss: {loss:.4f} | Acc: {acc:.4f} | Prec: {prec:.4f} | Rec: {rec:.4f} | F1: {f1:.4f}")
-	
-        if epoch % 15 == 0:
-            torch.save(model.state_dict(), os.path.join(run_dir, f"model_epoch{epoch}.pth"))
+        loss, acc, prec, rec, f1 = train_one_epoch(model, train_loader, criterion, optimizer, device)
+        print(f"Train Loss: {loss:.4f} | Acc: {acc:.4f} | Prec: {prec:.4f} | Rec: {rec:.4f} | F1: {f1:.4f}")
+
+        val_acc, val_prec, val_rec, val_f1 = evaluate(model, val_loader, device)
+        print(f"Val Acc: {val_acc:.4f} | Prec: {val_prec:.4f} | Rec: {val_rec:.4f} | F1: {val_f1:.4f}")
+
+        if f1 > best_f1:
+            best_f1 = f1
+            torch.save(model.state_dict(), os.path.join(save_dir, "best_model.pth"))
+
+        if epoch % 10 == 0 or epoch == args.epochs:
+            torch.save(model.state_dict(), os.path.join(save_dir, f"model_epoch{epoch}.pth"))
 
 if __name__ == "__main__":
     main()
-
