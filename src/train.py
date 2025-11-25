@@ -85,7 +85,7 @@ def main():
         loss, acc, prec, rec, f1 = train_one_epoch(model, loader, criterion, optimizer, device)
         print(f"Loss: {loss:.4f} | Acc: {acc:.4f} | Prec: {prec:.4f} | Rec: {rec:.4f} | F1: {f1:.4f}")
 	
-	if epoch % 15 == 0:
+        if epoch % 15 == 0:
             torch.save(model.state_dict(), os.path.join(run_dir, f"model_epoch{epoch}.pth"))
 
 if __name__ == "__main__":
