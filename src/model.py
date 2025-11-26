@@ -6,7 +6,7 @@ class TENet(nn.Module):
         super().__init__()
         # Embedding sizes based on bit widths
         sizes = [2, 128, 32, 32, 256, 2, 8192, 16, 8, 8, 32, 8192, 16, 16, 16]
-        embed_dim = 20  # suitable for 5-head transformers
+        embed_dim = 5
         self.embed_layers = nn.ModuleList(
             nn.Embedding(s, embed_dim) for s in sizes
         )
@@ -14,16 +14,16 @@ class TENet(nn.Module):
         # Transformer encoder branches
         heads = 5
         self.pdte = nn.TransformerEncoder(
-            nn.TransformerEncoderLayer(d_model=60, nhead=heads, batch_first=True), num_layers=2)
+            nn.TransformerEncoderLayer(d_model=15, nhead=heads, batch_first=True), num_layers=1)
         self.gcte = nn.TransformerEncoder(
-            nn.TransformerEncoderLayer(d_model=80, nhead=heads, batch_first=True), num_layers=2)
+            nn.TransformerEncoderLayer(d_model=20, nhead=heads, batch_first=True), num_layers=1)
         self.cicte = nn.TransformerEncoder(
-            nn.TransformerEncoderLayer(d_model=80, nhead=heads, batch_first=True), num_layers=2)
+            nn.TransformerEncoderLayer(d_model=20, nhead=heads, batch_first=True), num_layers=1)
         self.licte = nn.TransformerEncoder(
-            nn.TransformerEncoderLayer(d_model=80, nhead=heads, batch_first=True), num_layers=2)
+            nn.TransformerEncoderLayer(d_model=20, nhead=heads, batch_first=True), num_layers=1)
 
         # Fusion MLP
-        self.fc1 = nn.Linear(300, 64)
+        self.fc1 = nn.Linear(75, 64)
         self.bn1 = nn.BatchNorm1d(64)
         self.fc2 = nn.Linear(64, 1)
 

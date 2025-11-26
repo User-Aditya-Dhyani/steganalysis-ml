@@ -89,6 +89,7 @@ def main():
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--train-dir", type=str, default="data_preprocessed/train")
+    parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint to resume training")
     args = parser.parse_args()
 
     torch.backends.cudnn.benchmark = True
@@ -105,12 +106,15 @@ def main():
     val_set = VStegoDataset([samples[i] for i in val_idx])
 
     train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True,
-                              num_workers=4, pin_memory=True, persistent_workers=True)
+                              num_workers=4, pin_memory=True, persistent_workers=True, drop_last=True)
     val_loader = DataLoader(val_set, batch_size=args.batch_size, shuffle=False,
                             num_workers=4, pin_memory=True, persistent_workers=True)
 
     # Model setup
     model = TENet().to(device)
+    if args.resume and os.path.isfile(args.resume):
+        print(f"Resuming training from {args.resume}")
+        model.load_state_dict(torch.load(args.resume))
     criterion = nn.BCELoss()
     optimizer = optim.Adam(model.parameters(), lr=args.lr)
 
@@ -119,6 +123,7 @@ def main():
     save_dir = os.path.join("runs", f"run_{timestamp}")
     os.makedirs(save_dir, exist_ok=True)
     best_f1 = 0.0
+    best_acc = 0.0
 
     for epoch in range(1, args.epochs + 1):
         print(f"\nEpoch {epoch}/{args.epochs}")
@@ -128,11 +133,15 @@ def main():
         val_acc, val_prec, val_rec, val_f1 = evaluate(model, val_loader, device)
         print(f"Val Acc: {val_acc:.4f} | Prec: {val_prec:.4f} | Rec: {val_rec:.4f} | F1: {val_f1:.4f}")
 
-        if f1 > best_f1:
-            best_f1 = f1
-            torch.save(model.state_dict(), os.path.join(save_dir, "best_model.pth"))
+        if val_f1 > best_f1:
+            best_f1 = val_f1
+            torch.save(model.state_dict(), os.path.join(save_dir, "best_model_f1.pth"))
 
-        if epoch % 10 == 0 or epoch == args.epochs:
+        if val_acc > best_acc:
+            best_acc = val_acc
+            torch.save(model.state_dict(), os.path.join(save_dir, "best_model_acc.pth"))
+
+        if epoch % 3 == 0 or epoch == args.epochs:
             torch.save(model.state_dict(), os.path.join(save_dir, f"model_epoch{epoch}.pth"))
 
 if __name__ == "__main__":
