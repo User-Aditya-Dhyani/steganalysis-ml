@@ -54,10 +54,10 @@ class TENetV13(nn.Module):
         self.gc_indices = [8, 9, 13, 14]        # GA1, GB1, GA2, GB2
 
         # Per-branch feature dimensions
-        pd_dim = len(self.pdc_indices) * embed_dim   # 3 * 5 = 15
-        ci_dim = len(self.cic_indices) * embed_dim   # 4 * 5 = 20
-        gc_dim = len(self.gc_indices) * embed_dim    # 4 * 5 = 20
-        li_dim = len(self.lic_indices) * embed_dim   # 4 * 5 = 20
+        pd_dim = len(self.pdc_indices) * embed_dim * 2   # 3 * 5 = 15
+        ci_dim = len(self.cic_indices) * embed_dim * 2   # 4 * 5 = 20
+        gc_dim = len(self.gc_indices) * embed_dim * 2    # 4 * 5 = 20
+        li_dim = len(self.lic_indices) * embed_dim * 2   # 4 * 5 = 20
 
         # Codeword-usage-specific transformer encoders (PDCTE, CICTE, GCTE, LICTE)
         self.pdte = nn.TransformerEncoder(
@@ -114,6 +114,10 @@ class TENetV13(nn.Module):
         self.bn1 = nn.BatchNorm1d(64)
         self.fc2 = nn.Linear(64, 1)
 
+        #Attention Pooling
+        self.att_w1 = nn.Linear(fusion_dim, 64)
+        self.att_w2 = nn.Linear(64, 1)
+
     def _build_embeddings(self, x: torch.Tensor):
         """
         x: (B, T, 15) integer codewords.
@@ -139,6 +143,25 @@ class TENetV13(nn.Module):
 
         return embeds  # list of 15 tensors (B, T, D)
 
+    def _build_embeddings_with_residuals(self, x: torch.Tensor):
+        # base embeddings
+        embeds = self._build_embeddings(x)  # list of 15 tensors (B,T,D)
+    
+        B, T, D = embeds[0].shape
+    
+        residuals = []
+        for e in embeds:
+            # e: (B,T,D)
+            # residual = e_t - e_(t-1), with zero pad for first frame
+            r = e[:, 1:, :] - e[:, :-1, :]
+            r = torch.cat([torch.zeros(B, 1, D, device=e.device), r], dim=1)
+            residuals.append(r)
+    
+        # fused embedding = concat(original, residual)
+        fused = [torch.cat([e, r], dim=-1) for e, r in zip(embeds, residuals)]
+        return fused  # list of 15 tensors (B,T,2D)
+
+
     def _select_group(self, embeds, indices):
         """
         embeds: list[15] of (B, T, D)
@@ -154,7 +177,7 @@ class TENetV13(nn.Module):
         Returns logits: (batch,)
         """
         # 1) Codeword + position embeddings
-        embeds = self._build_embeddings(x)
+        embeds = self._build_embeddings_with_residuals(x)
 
         # 2) Usage-based groups (PDC, CIC, GC, LIC) – each still (B, T, *)
         pdc = self._select_group(embeds, self.pdc_indices)  # (B, T, 15)
@@ -175,7 +198,7 @@ class TENetV13(nn.Module):
         fused_out = self.ffte(fused_seq)  # (B, T, 75)
 
         # 6) Global average pooling over frames -> (B, 75)
-        fused_vec = fused_out.mean(dim=1)
+        fused_vec = self.attention_pool(fused_out)
 
         # 7) Classification head
         h = self.fc1(fused_vec)      # (B, 64)
@@ -185,6 +208,14 @@ class TENetV13(nn.Module):
 
         # NOTE: return logits; use BCEWithLogitsLoss during training.
         return logit
+    
+    def attention_pool(self, h):
+        # h: (B, T, 75)
+        a = torch.tanh(self.att_w1(h))      # (B,T,64)
+        a = self.att_w2(a).squeeze(-1)      # (B,T)
+        w = torch.softmax(a, dim=1)         # (B,T)
+        return (h * w.unsqueeze(-1)).sum(dim=1)  # (B,75)
+
 
 class TENetV13_MultiTask(TENetV13):
     """
@@ -221,7 +252,7 @@ class TENetV13_MultiTask(TENetV13):
             algo_logits:   (B, 2)
         """
         # Use parent embedding + branch extraction + FFTE
-        embeds = self._build_embeddings(x)
+        embeds = self._build_embeddings_with_residuals(x)
         pdc = self._select_group(embeds, self.pdc_indices)
         cic = self._select_group(embeds, self.cic_indices)
         gc  = self._select_group(embeds, self.gc_indices)
@@ -234,7 +265,7 @@ class TENetV13_MultiTask(TENetV13):
 
         fused_seq = torch.cat([pdc_out, cic_out, gc_out, lic_out], dim=-1)
         fused_out = self.ffte(fused_seq)
-        fused_vec = fused_out.mean(dim=1)  # (B, 75)
+        fused_vec = self.attention_pool(fused_out)
 
         # Algorithm prediction head
         algo_logits = self.algo_head(fused_vec)  # (B, 2)
@@ -253,7 +284,7 @@ class TENetV13_MultiTask(TENetV13):
 
 class TENetV13_MultiTaskPure(TENetV13):
     """
-    Pure Option-C Multi-task version of TENetV13.
+    Pure Multi-task version of TENetV13.
     - Main head: steganalysis (cover vs stego)
     - Aux head: QIM vs PMS (only for stego samples)
     - No soft-conditioning, no feature concatenation.
@@ -264,7 +295,7 @@ class TENetV13_MultiTaskPure(TENetV13):
         super().__init__(embed_dim, n_heads, ff_dim)
 
         # Add a simple algorithm classifier (2 classes: QIM, PMS)
-        self.algo_head = nn.Linear(75, 2)  # uses fused_vec
+        self.algo_head = nn.Linear(150, 2)  # uses fused_vec
 
     def forward(self, x):
         """
@@ -274,7 +305,7 @@ class TENetV13_MultiTaskPure(TENetV13):
         """
 
         # Reuse parent forward up to fused_vec
-        embeds = self._build_embeddings(x)
+        embeds = self._build_embeddings_with_residuals(x)
 
         # Extract grouped codewords
         pdc = self._select_group(embeds, self.pdc_indices)
@@ -291,7 +322,7 @@ class TENetV13_MultiTaskPure(TENetV13):
         # Fusion
         fused_seq = torch.cat([pdc_out, cic_out, gc_out, lic_out], dim=-1)
         fused_out = self.ffte(fused_seq)
-        fused_vec = fused_out.mean(dim=1)  # (B, 75)
+        fused_vec = self.attention_pool(fused_out)
 
         # Main stego classifier (same as TENetV13)
         h = torch.relu(self.bn1(self.fc1(fused_vec)))

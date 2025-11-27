@@ -162,6 +162,62 @@ def train_one_epoch_multitask_pure(model, loader, ce_stego, ce_algo, optimizer, 
     f1 = f1_score(y_true, y_pred)
     return avg_loss, acc, prec, rec, f1
 
+def train_one_epoch_multitask_soft(model, loader, ce_stego, ce_algo, optimizer, device, lambda_algo):
+
+    model.train()
+    running_loss = 0.0
+    y_true, y_pred = [], []
+
+    pbar = tqdm(loader, desc="Training", leave=False)
+    for data, stego_label, algo_label in pbar:
+
+        data = data.to(device)
+        stego_label = stego_label.to(device)
+
+        # Extract algo_list of Python ints / None
+        algo_list = []
+        for a in algo_label:
+            algo_list.append(None if a is None else a.item())
+
+        optimizer.zero_grad()
+        stego_logits, algo_logits = model(data)
+
+        # Main loss
+        loss_stego = ce_stego(stego_logits, stego_label)
+
+        # Mask for stego samples with algo label
+        mask = torch.tensor([a is not None for a in algo_list], device=device)
+
+        if mask.any():
+            algo_targets = torch.tensor(
+                [a for a in algo_list if a is not None],
+                device=device,
+                dtype=torch.long
+            )
+            loss_algo = ce_algo(algo_logits[mask], algo_targets)
+        else:
+            loss_algo = 0.0
+
+        loss = loss_stego + lambda_algo * loss_algo
+        loss.backward()
+        optimizer.step()
+
+        running_loss += loss_stego.item()
+
+        pred = (stego_logits > 0).float().cpu().numpy()
+        y_pred.extend(pred)
+        y_true.extend(stego_label.cpu().numpy())
+
+        pbar.set_postfix(loss=running_loss / len(y_true))
+
+    avg_loss = running_loss / len(loader)
+    acc = accuracy_score(y_true, y_pred)
+    prec = precision_score(y_true, y_pred)
+    rec = recall_score(y_true, y_pred)
+    f1 = f1_score(y_true, y_pred)
+
+    return avg_loss, acc, prec, rec, f1
+
 
 def evaluate(model, loader, device):
     model.eval()
@@ -192,7 +248,7 @@ def main():
     parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint to resume training")
     parser.add_argument("--model-type", type=str,
                         default="tenet",
-                        choices=["tenet", "multitask-pure"])
+                        choices=["tenet", "multitask-pure", "multitask-soft"])
     parser.add_argument("--lambda-algo", type=float, default=0.2)
     args = parser.parse_args()
 
@@ -222,8 +278,10 @@ def main():
     elif args.model_type == "multitask-pure":
         model = TENetV13_MultiTaskPure().to(device)
         multitask = True
-    
 
+    elif args.model_type == "multitask-soft":
+        model = TENetV13_MultiTask().to(device)
+        multitask = True
         
     if args.resume and os.path.isfile(args.resume):
         print(f"Resuming training from {args.resume}")
@@ -250,7 +308,13 @@ def main():
             loss, acc, prec, rec, f1 = train_one_epoch_multitask_pure(
                 model, train_loader, ce_stego, ce_algo, optimizer, device, args.lambda_algo
             )
-        
+
+        elif args.model_type == "multitask-soft":
+            loss, acc, prec, rec, f1 = train_one_epoch_multitask_soft(
+                model, train_loader, ce_stego, ce_algo, optimizer, device, args.lambda_algo
+            )
+
+
 
         print(f"Train Loss: {loss:.4f} | Acc: {acc:.4f} | Prec: {prec:.4f} | Rec: {rec:.4f} | F1: {f1:.4f}")
 
@@ -260,12 +324,14 @@ def main():
         if val_f1 > best_f1:
             best_f1 = val_f1
             torch.save(model.state_dict(), os.path.join(save_dir, "best_model_f1.pth"))
+            print("changed best_model_f1")
 
         if val_acc > best_acc:
             best_acc = val_acc
             torch.save(model.state_dict(), os.path.join(save_dir, "best_model_acc.pth"))
+            print("changed best_model_acc")
 
-        if epoch % 3 == 0 or epoch == args.epochs:
+        if epoch % 2 == 0 or epoch == args.epochs:
             torch.save(model.state_dict(), os.path.join(save_dir, f"model_epoch{epoch}.pth"))
 
         scheduler.step()
