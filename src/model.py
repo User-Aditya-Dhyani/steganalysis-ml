@@ -185,3 +185,119 @@ class TENetV13(nn.Module):
 
         # NOTE: return logits; use BCEWithLogitsLoss during training.
         return logit
+
+class TENetV13_MultiTask(TENetV13):
+    """
+    Multi-task V13:
+       - Main head: steganalysis (cover vs stego)
+       - Aux head: algorithm type (QIM vs PMS) on *stego* samples only
+       - Soft-conditioning: algo embedding concatenated into final classifier
+    """
+
+    def __init__(self,
+                 embed_dim: int = 5,
+                 n_heads: int = 5,
+                 ff_dim: int = 2048,
+                 algo_emb_dim: int = 8):
+        super().__init__(embed_dim, n_heads, ff_dim)
+
+        fusion_dim = 75
+
+        # Algorithm prediction head (QIM vs PMS)
+        self.algo_head = nn.Linear(fusion_dim, 2)
+
+        # Project p=[p_QIM,p_PMS] → algo_emb (8-D)
+        self.algo_project = nn.Linear(2, algo_emb_dim)
+
+        # Final stego classifier takes [fusion + algo_emb]
+        self.fc1 = nn.Linear(fusion_dim + algo_emb_dim, 64)
+        self.bn1 = nn.BatchNorm1d(64)
+        self.fc2 = nn.Linear(64, 1)
+
+    def forward(self, x):
+        """
+        Returns:
+            stego_logits:  (B,)
+            algo_logits:   (B, 2)
+        """
+        # Use parent embedding + branch extraction + FFTE
+        embeds = self._build_embeddings(x)
+        pdc = self._select_group(embeds, self.pdc_indices)
+        cic = self._select_group(embeds, self.cic_indices)
+        gc  = self._select_group(embeds, self.gc_indices)
+        lic = self._select_group(embeds, self.lic_indices)
+
+        pdc_out = self.pdte(pdc)
+        cic_out = self.cicte(cic)
+        gc_out  = self.gcte(gc)
+        lic_out = self.licte(lic)
+
+        fused_seq = torch.cat([pdc_out, cic_out, gc_out, lic_out], dim=-1)
+        fused_out = self.ffte(fused_seq)
+        fused_vec = fused_out.mean(dim=1)  # (B, 75)
+
+        # Algorithm prediction head
+        algo_logits = self.algo_head(fused_vec)  # (B, 2)
+        algo_probs = torch.softmax(algo_logits, dim=-1)  # (B, 2)
+
+        # Soft-conditioning embedding
+        algo_emb = torch.relu(self.algo_project(algo_probs))  # (B, algo_emb_dim)
+
+        # Final classifier combines fused features + algo embedding
+        final_vec = torch.cat([fused_vec, algo_emb], dim=-1)  # (B, 75+algo_emb)
+
+        h = torch.relu(self.bn1(self.fc1(final_vec)))
+        stego_logits = self.fc2(h).squeeze(-1)
+
+        return stego_logits, algo_logits
+
+class TENetV13_MultiTaskPure(TENetV13):
+    """
+    Pure Option-C Multi-task version of TENetV13.
+    - Main head: steganalysis (cover vs stego)
+    - Aux head: QIM vs PMS (only for stego samples)
+    - No soft-conditioning, no feature concatenation.
+    - Shared encoder (embeddings + 4 TEs + FFTE) unchanged.
+    """
+
+    def __init__(self, embed_dim=5, n_heads=5, ff_dim=2048):
+        super().__init__(embed_dim, n_heads, ff_dim)
+
+        # Add a simple algorithm classifier (2 classes: QIM, PMS)
+        self.algo_head = nn.Linear(75, 2)  # uses fused_vec
+
+    def forward(self, x):
+        """
+        Returns:
+            stego_logits: (B,)
+            algo_logits:  (B, 2)
+        """
+
+        # Reuse parent forward up to fused_vec
+        embeds = self._build_embeddings(x)
+
+        # Extract grouped codewords
+        pdc = self._select_group(embeds, self.pdc_indices)
+        cic = self._select_group(embeds, self.cic_indices)
+        gc  = self._select_group(embeds, self.gc_indices)
+        lic = self._select_group(embeds, self.lic_indices)
+
+        # Branch transformers
+        pdc_out = self.pdte(pdc)
+        cic_out = self.cicte(cic)
+        gc_out  = self.gcte(gc)
+        lic_out = self.licte(lic)
+
+        # Fusion
+        fused_seq = torch.cat([pdc_out, cic_out, gc_out, lic_out], dim=-1)
+        fused_out = self.ffte(fused_seq)
+        fused_vec = fused_out.mean(dim=1)  # (B, 75)
+
+        # Main stego classifier (same as TENetV13)
+        h = torch.relu(self.bn1(self.fc1(fused_vec)))
+        stego_logits = self.fc2(h).squeeze(-1)  # (B,)
+
+        # Algorithm classifier
+        algo_logits = self.algo_head(fused_vec)  # (B,2)
+
+        return stego_logits, algo_logits
