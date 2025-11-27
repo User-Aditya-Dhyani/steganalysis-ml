@@ -4,7 +4,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader, Subset
 from sklearn.model_selection import train_test_split
-from model import TENet
+from model import TENetV13
 import torch.nn as nn
 import torch.optim as optim
 from tqdm import tqdm
@@ -49,6 +49,7 @@ def train_one_epoch(model, loader, criterion, optimizer, device):
         optimizer.step()
 
         running_loss += loss.item()
+        probs = torch.sigmoid(output)
         pred = (output > 0.5).float().detach().cpu().numpy()
         y_pred.extend(pred)
         y_true.extend(target.detach().cpu().numpy())
@@ -73,6 +74,7 @@ def evaluate(model, loader, device):
         for data, target in loader:
             data, target = data.to(device), target.to(device).float()
             output = model(data)
+            probs = torch.sigmoid(output)
             preds = (output > 0.5).float().cpu().numpy()
             y_pred.extend(preds)
             y_true.extend(target.cpu().numpy())
@@ -111,12 +113,13 @@ def main():
                             num_workers=4, pin_memory=True, persistent_workers=True)
 
     # Model setup
-    model = TENet().to(device)
+    model = TENetV13().to(device)
     if args.resume and os.path.isfile(args.resume):
         print(f"Resuming training from {args.resume}")
         model.load_state_dict(torch.load(args.resume))
-    criterion = nn.BCELoss()
-    optimizer = optim.Adam(model.parameters(), lr=args.lr)
+    criterion = nn.BCEWithLogitsLoss()
+    optimizer = optim.Adam(model.parameters(), lr=args.lr, weight_decay=0.0001)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=0.000001)
 
     # Save directory setup
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -143,6 +146,8 @@ def main():
 
         if epoch % 3 == 0 or epoch == args.epochs:
             torch.save(model.state_dict(), os.path.join(save_dir, f"model_epoch{epoch}.pth"))
+
+        scheduler.step()
 
 if __name__ == "__main__":
     main()
