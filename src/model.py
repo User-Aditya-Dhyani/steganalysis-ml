@@ -332,3 +332,102 @@ class TENetV13_MultiTaskPure(TENetV13):
         algo_logits = self.algo_head(fused_vec)  # (B,2)
 
         return stego_logits, algo_logits
+
+
+class TENetV13_MoE(TENetV13):
+    """
+    TENet V13 with Mixture-of-Experts fusion:
+      - Shared embeddings + 4 branch encoders (PDC, CIC, GC, LIC) from TENetV13
+      - Two separate fusion encoders: one "QIM-like", one "PMS-like"
+      - A gating network that blends the two expert outputs per sample
+    Output: logits of shape (batch,)
+    """
+
+    def __init__(self,
+                 embed_dim: int = 5,
+                 n_heads: int = 5,
+                 ff_dim: int = 2048,
+                 gate_hidden_dim: int = 32):
+        super().__init__(embed_dim, n_heads, ff_dim)
+
+        # Infer fusion_dim from existing classifier input to stay consistent
+        fusion_dim = self.fc1.in_features  # e.g. 150 with your residual setup
+
+        # Expert 1: QIM-like fusion transformer
+        self.ffte_qim = nn.TransformerEncoder(
+            nn.TransformerEncoderLayer(
+                d_model=fusion_dim,
+                nhead=n_heads,
+                dim_feedforward=ff_dim,
+                batch_first=True,
+            ),
+            num_layers=1,
+        )
+
+        # Expert 2: PMS-like fusion transformer
+        self.ffte_pms = nn.TransformerEncoder(
+            nn.TransformerEncoderLayer(
+                d_model=fusion_dim,
+                nhead=n_heads,
+                dim_feedforward=ff_dim,
+                batch_first=True,
+            ),
+            num_layers=1,
+        )
+
+        # Gating network: decides how much to trust QIM vs PMS expert
+        self.gate_fc1 = nn.Linear(fusion_dim, gate_hidden_dim)
+        self.gate_fc2 = nn.Linear(gate_hidden_dim, 2)  # 2 experts → 2 gate weights
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        x: (batch, T, 15)
+        Returns:
+            logits: (batch,)
+        """
+        # 1) Build residual-augmented embeddings
+        embeds = self._build_embeddings_with_residuals(x)
+
+        # 2) Group by codeword usage
+        pdc = self._select_group(embeds, self.pdc_indices)
+        cic = self._select_group(embeds, self.cic_indices)
+        gc  = self._select_group(embeds, self.gc_indices)
+        lic = self._select_group(embeds, self.lic_indices)
+
+        # 3) Branch-specific encoders (shared across experts)
+        pdc_out = self.pdte(pdc)
+        cic_out = self.cicte(cic)
+        gc_out  = self.gcte(gc)
+        lic_out = self.licte(lic)
+
+        # 4) Concatenate into fused sequence: (B, T, fusion_dim)
+        fused_seq = torch.cat([pdc_out, cic_out, gc_out, lic_out], dim=-1)
+
+        # 5) Expert fusion encoders
+        qim_seq = self.ffte_qim(fused_seq)   # (B, T, fusion_dim)
+        pms_seq = self.ffte_pms(fused_seq)   # (B, T, fusion_dim)
+
+        # 6) Attention pooling for each expert → (B, fusion_dim)
+        qim_vec = self.attention_pool(qim_seq)
+        pms_vec = self.attention_pool(pms_seq)
+
+        # 7) Gating network (on a shared summary)
+        #    Here we use the mean of the shared fused_seq as gate input
+        gate_input = fused_seq.mean(dim=1)              # (B, fusion_dim)
+        g = torch.relu(self.gate_fc1(gate_input))       # (B, gate_hidden_dim)
+        gate_logits = self.gate_fc2(g)                  # (B, 2)
+        gate = torch.softmax(gate_logits, dim=-1)       # (B, 2)
+
+        # 8) Blend experts according to gate
+        gate_qim = gate[:, 0].unsqueeze(-1)             # (B, 1)
+        gate_pms = gate[:, 1].unsqueeze(-1)             # (B, 1)
+        fused_vec = gate_qim * qim_vec + gate_pms * pms_vec  # (B, fusion_dim)
+
+        # 9) Final classifier (reuses TENetV13 head)
+        h = self.fc1(fused_vec)
+        h = self.bn1(h)
+        h = torch.relu(h)
+        logit = self.fc2(h).squeeze(-1)                 # (B,)
+
+        return logit
+

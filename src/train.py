@@ -4,7 +4,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader, Subset
 from sklearn.model_selection import train_test_split
-from model import TENetV13, TENetV13_MultiTask, TENetV13_MultiTaskPure
+from model import TENetV13, TENetV13_MultiTask, TENetV13_MultiTaskPure, TENetV13_MoE
 import torch.nn as nn
 import torch.optim as optim
 from tqdm import tqdm
@@ -248,7 +248,7 @@ def main():
     parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint to resume training")
     parser.add_argument("--model-type", type=str,
                         default="tenet",
-                        choices=["tenet", "multitask-pure", "multitask-soft"])
+                        choices=["tenet", "multitask-pure", "multitask-soft", "moe"])
     parser.add_argument("--lambda-algo", type=float, default=0.2)
     args = parser.parse_args()
 
@@ -282,6 +282,10 @@ def main():
     elif args.model_type == "multitask-soft":
         model = TENetV13_MultiTask().to(device)
         multitask = True
+    
+    elif args.model_type == "moe":
+        model = TENetV13_MoE().to(device)
+        multitask = False
         
     if args.resume and os.path.isfile(args.resume):
         print(f"Resuming training from {args.resume}")
@@ -313,7 +317,11 @@ def main():
             loss, acc, prec, rec, f1 = train_one_epoch_multitask_soft(
                 model, train_loader, ce_stego, ce_algo, optimizer, device, args.lambda_algo
             )
-
+        
+        elif args.model_type == "moe":
+            loss, acc, prec, rec, f1 = train_one_epoch(
+                model, train_loader, criterion, optimizer, device
+            )
 
 
         print(f"Train Loss: {loss:.4f} | Acc: {acc:.4f} | Prec: {prec:.4f} | Rec: {rec:.4f} | F1: {f1:.4f}")
