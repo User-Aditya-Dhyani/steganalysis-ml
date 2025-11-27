@@ -250,6 +250,7 @@ def main():
                         default="tenet",
                         choices=["tenet", "multitask-pure", "multitask-soft", "moe"])
     parser.add_argument("--lambda-algo", type=float, default=0.2)
+    parser.add_argument("--only-qim", action="store_true", help="Train and validate only on QIM stego samples, with balanced cover samples")
     args = parser.parse_args()
 
     torch.backends.cudnn.benchmark = True
@@ -257,6 +258,22 @@ def main():
 
     # Prepare dataset and split
     samples = get_samples(args.train_dir)
+    if args.only_qim:
+        print("Using ONLY QIM samples with balanced cover")
+        qim_stego = [s for s in samples if s[1] == 1 and s[2] == 0]   # stego_label==1 and algo_label==0 (QIM)
+        cover = [s for s in samples if s[1] == 0]                     # all covers
+
+        # balance dataset: number of cover == number of QIM stego
+        n = len(qim_stego)
+        if n == 0:
+            raise ValueError("No QIM samples found in dataset.")
+
+        # reduce cover samples to match
+        cover = cover[:n]
+
+        # final balanced dataset
+        samples = qim_stego + cover
+        print(f"Selected {len(qim_stego)} QIM stego + {len(cover)} cover (balanced)")
     paths = [s[0] for s in samples]
     labels = [s[1] for s in samples]
     train_idx, val_idx = train_test_split(

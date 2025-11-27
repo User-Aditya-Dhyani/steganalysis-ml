@@ -53,11 +53,11 @@ class TENetV13(nn.Module):
         # GCs: gain codewords
         self.gc_indices = [8, 9, 13, 14]        # GA1, GB1, GA2, GB2
 
-        # Per-branch feature dimensions
-        pd_dim = len(self.pdc_indices) * embed_dim * 2   # 3 * 5 = 15
-        ci_dim = len(self.cic_indices) * embed_dim * 2   # 4 * 5 = 20
-        gc_dim = len(self.gc_indices) * embed_dim * 2    # 4 * 5 = 20
-        li_dim = len(self.lic_indices) * embed_dim * 2   # 4 * 5 = 20
+        # Per-branch feature dimensions    #change embed_dim to embed_dim * 2 if using residual
+        pd_dim = len(self.pdc_indices) * embed_dim   # 3 * 5 = 15
+        ci_dim = len(self.cic_indices) * embed_dim   # 4 * 5 = 20
+        gc_dim = len(self.gc_indices) * embed_dim    # 4 * 5 = 20
+        li_dim = len(self.lic_indices) * embed_dim   # 4 * 5 = 20
 
         # Codeword-usage-specific transformer encoders (PDCTE, CICTE, GCTE, LICTE)
         self.pdte = nn.TransformerEncoder(
@@ -177,7 +177,7 @@ class TENetV13(nn.Module):
         Returns logits: (batch,)
         """
         # 1) Codeword + position embeddings
-        embeds = self._build_embeddings_with_residuals(x)
+        embeds = self._build_embeddings(x)
 
         # 2) Usage-based groups (PDC, CIC, GC, LIC) – each still (B, T, *)
         pdc = self._select_group(embeds, self.pdc_indices)  # (B, T, 15)
