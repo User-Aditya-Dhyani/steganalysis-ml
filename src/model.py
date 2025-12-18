@@ -351,7 +351,7 @@ class TENetV13_MoE(TENetV13):
         super().__init__(embed_dim, n_heads, ff_dim)
 
         # Infer fusion_dim from existing classifier input to stay consistent
-        fusion_dim = self.fc1.in_features  # e.g. 150 with your residual setup
+        fusion_dim = self.fc1.in_features  # e.g. 150 with residual setup
 
         # Expert 1: QIM-like fusion transformer
         self.ffte_qim = nn.TransformerEncoder(
