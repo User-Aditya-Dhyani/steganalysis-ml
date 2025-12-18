@@ -1,6 +1,6 @@
 Some considerations:
 
-  Some parameters need to be changed manually when switching between models.
+  Some parameters need to be changed manually when switching between models and execution parameters.
 
   main.rs is for pre-processing.
 
